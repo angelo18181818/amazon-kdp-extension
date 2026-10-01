@@ -1,18 +1,19 @@
 // ==UserScript==
-// @name         KDP Amazon Scanner
+// @name         KDP Amazon Scanner - Above Cover Fix
 // @namespace    kdp-scanner
-// @version      2.0
-// @description  Scanner automatico per BSR, reviews, subcategories e self-published nei risultati Amazon.
+// @version      3.1.0
+// @description  BSR, recensioni ed editore sopra le copertine; supporto shadow DOM e carousel.
 // @author       Angel
-// @match        https://www.amazon.com/s*
-// @match        https://www.amazon.co.uk/s*
-// @match        https://www.amazon.de/s*
-// @match        https://www.amazon.fr/s*
-// @match        https://www.amazon.it/s*
-// @match        https://www.amazon.es/s*
-// @match        https://www.amazon.ca/s*
-// @match        https://www.amazon.com.au/s*
+// @match        https://www.amazon.com/*
+// @match        https://www.amazon.co.uk/*
+// @match        https://www.amazon.de/*
+// @match        https://www.amazon.fr/*
+// @match        https://www.amazon.it/*
+// @match        https://www.amazon.es/*
+// @match        https://www.amazon.ca/*
+// @match        https://www.amazon.com.au/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
 // @connect      www.amazon.com
 // @connect      www.amazon.co.uk
 // @connect      www.amazon.de
@@ -27,859 +28,468 @@
 (function () {
     'use strict';
 
-    const MAX_CONCURRENT = 2;
+    // Tre richieste simultanee: circa un terzo di tempo in meno rispetto a due,
+    // quando le risposte Amazon hanno durata simile.
+    const MAX_CONCURRENT = 5;
     const ONLY_BOOKS = false;
+    const cache = new Map();
+    const pending = new Map();
+    let states = new WeakMap();
+    const observedRoots = new WeakSet();
+    const boxesByCard = new WeakMap();
+    const queue = [];
+    let workers = 0;
+    let scanTimer;
 
-    const dataCache = new Map();
-    const promiseCache = new Map();
-    const queuedCards = new WeakSet();
+    const clean = value => String(value || '')
+        .replace(/[\u200e\u200f\u061c\u202a-\u202e]/g, '')
+        .replace(/\s+/g, ' ').trim();
+    const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[character]));
+    // textContent funziona anche sui documenti HTML non collegati alla pagina.
+    const text = element => clean(element?.textContent);
+    const parentOf = element => element?.parentElement || element?.getRootNode?.().host || null;
 
-    let queue = [];
-    let activeWorkers = 0;
-    let observerStarted = false;
-
-    function cleanText(text) {
-        return (text || "")
-            .replace(/[\u200e\u200f\u061c\u202a-\u202e]/g, "")
-            .replace(/\s+/g, " ")
-            .trim();
-    }
-
-    function cleanMultiline(text) {
-        return (text || "")
-            .replace(/[\u200e\u200f\u061c\u202a-\u202e]/g, "")
-            .replace(/[ \t]+/g, " ")
-            .replace(/\n\s+/g, "\n")
-            .trim();
-    }
-
-    function htmlEscape(str) {
-        return String(str || "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;");
-    }
-
-    function makeProductUrl(asin) {
-        return `${location.origin}/dp/${asin}`;
-    }
-
-    function safeDecode(value) {
-        if (!value) return "";
-        try {
-            return decodeURIComponent(value);
-        } catch (e) {
-            return value;
+    const CSS = `
+        .kdp-lux {
+            display:block !important; position:relative !important;
+            width:100% !important; max-width:100% !important;
+            height:auto !important; min-height:fit-content !important;
+            max-height:none !important; flex:0 0 auto !important;
+            align-self:stretch !important; box-sizing:border-box !important;
+            margin:0 0 10px !important; padding:8px !important;
+            border:1px solid #aa8c36 !important; border-radius:10px !important;
+            background:linear-gradient(135deg,#121212,#282311) !important;
+            color:#f8f3df !important; font:11px/1.35 Arial,sans-serif !important;
+            overflow:visible !important; white-space:normal !important;
+            text-align:left !important; pointer-events:auto !important;
         }
+        .kdp-lux * { box-sizing:border-box !important; }
+        .kdp-lux-row {
+            display:flex !important; flex-wrap:wrap !important;
+            align-items:flex-start !important; gap:4px !important;
+            margin:0 0 4px !important;
+        }
+        .kdp-lux-brand {
+            display:inline-block !important; padding:2px 6px !important;
+            background:#d4af37 !important; color:#15120a !important;
+            border-radius:8px !important; font-weight:900 !important;
+        }
+        .kdp-lux-chip {
+            display:inline-block !important; min-width:0 !important;
+            max-width:100% !important; padding:3px 5px !important;
+            border:1px solid #63552d !important; border-radius:6px !important;
+            background:#ffffff0d !important; color:#f8f3df !important;
+            white-space:normal !important; overflow-wrap:anywhere !important;
+        }
+        .kdp-lux-chip strong { color:#e7c760 !important; }
+        .kdp-lux-sub { display:grid !important; gap:4px !important; }
+        .kdp-lux-sub .kdp-lux-chip { color:#f0dd9e !important; font-size:10px !important; }
+        .kdp-lux .sp-yes { background:#124b2a !important; }
+        .kdp-lux .sp-no { background:#4d1a1a !important; }
+        .kdp-lux .sp-unknown { background:#414141 !important; }
+        .kdp-lux.kdp-loading { background:#192744 !important; }
+        .kdp-lux.kdp-error { background:#572609 !important; }
+    `;
+
+    function ensureStyle(root) {
+        if (root.querySelector('#kdp-lux-style-v3')) return;
+        const style = document.createElement('style');
+        style.id = 'kdp-lux-style-v3';
+        style.textContent = CSS;
+        (root.head || root).appendChild(style);
     }
 
-    function parseAsinFromUrl(href) {
-        if (!href) return "";
-
-        const variants = new Set();
-
-        variants.add(href);
-        variants.add(safeDecode(href));
-        variants.add(safeDecode(safeDecode(href)));
-
-        try {
-            const url = new URL(href, location.href);
-            variants.add(url.href);
-            variants.add(safeDecode(url.href));
-
-            const paramsToCheck = [
-                "url",
-                "u",
-                "redirect",
-                "redirectUrl",
-                "rd",
-                "r",
-                "psc"
-            ];
-
-            for (const key of paramsToCheck) {
-                const val = url.searchParams.get(key);
-                if (val) {
-                    variants.add(val);
-                    variants.add(safeDecode(val));
-                    variants.add(safeDecode(safeDecode(val)));
-                }
-            }
-        } catch (e) {}
-
-        for (const value of variants) {
-            if (!value) continue;
-
-            const direct =
-                value.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[/?#&]|$)/i) ||
-                value.match(/%2F(?:dp|gp%2Fproduct)%2F([A-Z0-9]{10})/i) ||
-                value.match(/[?&](?:asin|ASIN)=([A-Z0-9]{10})(?:[&#]|$)/i);
-
-            if (direct && direct[1]) {
-                return direct[1].toUpperCase();
-            }
+    function deepQueryAll(selector, root = document) {
+        const found = new Set();
+        const roots = [root];
+        const visited = new Set();
+        while (roots.length) {
+            const current = roots.pop();
+            if (!current || visited.has(current)) continue;
+            visited.add(current);
+            if (current.shadowRoot) roots.push(current.shadowRoot);
+            if (!current.querySelectorAll) continue;
+            current.querySelectorAll(selector).forEach(element => found.add(element));
+            current.querySelectorAll('*').forEach(element => {
+                if (element.shadowRoot) roots.push(element.shadowRoot);
+            });
         }
-
-        return "";
+        return [...found];
     }
 
-    function extractAsinFromElement(el) {
-        if (!el) return "";
-
-        const saved = el.getAttribute && el.getAttribute("data-kdp-asin");
-        if (saved) return saved;
-
-        const dataAsin = el.getAttribute && el.getAttribute("data-asin");
-        if (dataAsin && /^[A-Z0-9]{10}$/i.test(dataAsin)) {
-            return dataAsin.toUpperCase();
+    function deepClosest(element, selector) {
+        for (let count = 0; element && element !== document.body && count < 24; count++) {
+            if (element.matches?.(selector)) return element;
+            element = parentOf(element);
         }
+        return null;
+    }
 
-        const directLink =
-            el.matches && el.matches("a[href]")
-                ? el
-                : null;
-
-        const link =
-            directLink ||
-            el.querySelector?.("a[href]");
-
-        if (!link) return "";
-
-        const href = link.getAttribute("href") || link.href || "";
-        return parseAsinFromUrl(href);
+    function asinFrom(value) {
+        let source = String(value || '');
+        for (let count = 0; count < 3; count++) {
+            const match = source.match(/\/(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/ASIN|o\/ASIN)\/([A-Z0-9]{10})(?=[/?#&]|$)/i)
+                || source.match(/[?&](?:asin|pd_rd_i)=([A-Z0-9]{10})(?=[&#]|$)/i)
+                || source.match(/^([A-Z0-9]{10})$/i);
+            if (match) return match[1].toUpperCase();
+            try {
+                const decoded = decodeURIComponent(source);
+                if (decoded === source) break;
+                source = decoded;
+            } catch { break; }
+        }
+        return '';
     }
 
     function getAsin(card) {
-        const saved = card.getAttribute("data-kdp-asin");
-        if (saved) return saved;
-
-        const asin = extractAsinFromElement(card);
-
-        if (asin) {
-            card.setAttribute("data-kdp-asin", asin);
+        for (const name of ['data-asin', 'data-csa-c-asin', 'data-csa-c-item-id', 'asin']) {
+            const asin = asinFrom(card.getAttribute(name));
+            if (asin) return asin;
         }
-
-        return asin;
-    }
-
-    function isBookish(data) {
-        if (!data || data.blocked) return false;
-
-        const text = [
-            data.mainRank?.category || "",
-            ...(data.subRanks || []).map(r => r.category || "")
-        ].join(" ");
-
-        return /book|books|kindle|ebook|ebooks|audible|livre|livres|libro|libri|buch|bücher/i.test(text);
-    }
-
-    function removeBox(card) {
-        const box = card.querySelector(".kdp-lux");
-        if (box) box.remove();
-    }
-
-    function httpGet(url) {
-        return new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
-                method: "GET",
-                url,
-                timeout: 20000,
-                headers: {
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                },
-                onload: response => resolve(response.responseText),
-                onerror: error => reject(error),
-                ontimeout: () => reject(new Error("Timeout"))
-            });
-        });
-    }
-
-    function injectStyle() {
-        if (document.querySelector("#kdp-lux-style")) return;
-
-        const style = document.createElement("style");
-        style.id = "kdp-lux-style";
-        style.textContent = `
-            .kdp-lux {
-                position: relative;
-                display: block;
-                margin: 0 0 10px 0;
-                padding: 9px 10px 10px;
-                border-radius: 14px;
-                background:
-                    linear-gradient(135deg, rgba(18,18,18,.96) 0%, rgba(32,32,32,.95) 52%, rgba(46,37,12,.95) 100%);
-                border: 1px solid rgba(212,175,55,.28);
-                box-shadow:
-                    0 10px 24px rgba(0,0,0,.18),
-                    0 2px 10px rgba(212,175,55,.08),
-                    inset 0 1px 0 rgba(255,255,255,.06);
-                color: #f8f3df;
-                font-family: Inter, Arial, sans-serif;
-                font-size: 11.5px;
-                line-height: 1.28;
-                max-width: 100%;
-                box-sizing: border-box;
-                overflow: hidden;
-                backdrop-filter: blur(8px);
-            }
-
-            .kdp-lux::before {
-                content: "";
-                position: absolute;
-                inset: 0;
-                background:
-                    linear-gradient(110deg,
-                        rgba(255,255,255,0) 0%,
-                        rgba(255,255,255,.05) 14%,
-                        rgba(255,255,255,0) 28%);
-                pointer-events: none;
-            }
-
-            .kdp-lux.kdp-loading {
-                background:
-                    linear-gradient(135deg, rgba(25,33,62,.96) 0%, rgba(28,49,105,.95) 100%);
-                border-color: rgba(108,156,255,.30);
-                color: #eef5ff;
-            }
-
-            .kdp-lux.kdp-error {
-                background:
-                    linear-gradient(135deg, rgba(59,23,12,.96) 0%, rgba(106,44,13,.95) 100%);
-                border-color: rgba(255,166,92,.35);
-                color: #fff4ea;
-            }
-
-            .kdp-lux-top {
-                display: flex;
-                flex-wrap: wrap;
-                align-items: center;
-                gap: 6px;
-                margin-bottom: 6px;
-            }
-
-            .kdp-lux-brand {
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
-                padding: 3px 8px;
-                min-height: 22px;
-                border-radius: 999px;
-                font-size: 10px;
-                font-weight: 900;
-                letter-spacing: 1px;
-                text-transform: uppercase;
-                color: #15120a;
-                background: linear-gradient(135deg, #f8e08b 0%, #d4af37 55%, #b8871c 100%);
-                box-shadow:
-                    0 1px 0 rgba(255,255,255,.22) inset,
-                    0 4px 10px rgba(212,175,55,.18);
-            }
-
-            .kdp-lux-chip {
-                display: inline-flex;
-                align-items: center;
-                gap: 5px;
-                min-height: 22px;
-                padding: 3px 8px;
-                border-radius: 999px;
-                background: rgba(255,255,255,.06);
-                border: 1px solid rgba(212,175,55,.18);
-                color: #f8f3df;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.03);
-                white-space: normal;
-            }
-
-            .kdp-lux-chip strong {
-                display: inline-block;
-                font-size: 9.8px;
-                font-weight: 900;
-                letter-spacing: .8px;
-                text-transform: uppercase;
-                color: #e3c25b;
-                opacity: .98;
-            }
-
-            .kdp-lux-chip.sp-yes {
-                background: linear-gradient(135deg, rgba(24,71,42,.85) 0%, rgba(18,45,31,.92) 100%);
-                border-color: rgba(91,214,146,.26);
-                color: #dcffe8;
-            }
-
-            .kdp-lux-chip.sp-no {
-                background: linear-gradient(135deg, rgba(77,26,26,.76) 0%, rgba(45,20,20,.90) 100%);
-                border-color: rgba(255,130,130,.20);
-                color: #ffe3e3;
-            }
-
-            .kdp-lux-sub {
-                display: flex;
-                flex-wrap: wrap;
-                gap: 5px;
-            }
-
-            .kdp-lux-subchip {
-                display: inline-flex;
-                align-items: center;
-                padding: 3px 7px;
-                border-radius: 8px;
-                background: rgba(212,175,55,.08);
-                border: 1px solid rgba(212,175,55,.15);
-                color: #f0dd9e;
-                font-size: 10.8px;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,.03);
-                white-space: normal;
-            }
-
-            .kdp-lux-empty {
-                opacity: .72;
-                font-style: italic;
-                font-size: 10.8px;
-                color: #dccb92;
-            }
-        `;
-
-        document.head.appendChild(style);
-    }
-
-    function findProductCardFromLink(link) {
-        const known =
-            link.closest('div[data-component-type="s-search-result"]') ||
-            link.closest('li.a-carousel-card') ||
-            link.closest('div.a-carousel-card') ||
-            link.closest('.a-carousel-card') ||
-            link.closest('[data-cy="asin-faceout-container"]') ||
-            link.closest('[data-testid*="product"]') ||
-            link.closest('.puis-card-container') ||
-            link.closest('.AdHolder') ||
-            link.closest('div[data-asin]') ||
-            link.closest('li[data-asin]') ||
-            link.closest('div[cel_widget_id]');
-
-        if (known) return known;
-
-        let node = link.parentElement;
-        let best = null;
-
-        for (let depth = 0; node && node !== document.body && depth < 10; depth++) {
-            const text = cleanText(node.innerText || "");
-            const imgCount = node.querySelectorAll("img").length;
-            const linkCount = node.querySelectorAll("a[href]").length;
-            const rect = node.getBoundingClientRect();
-
-            const widthOk = !rect.width || (rect.width >= 80 && rect.width <= 420);
-            const textOk = text.length >= 10 && text.length <= 1400;
-            const linkOk = linkCount <= 12;
-
-            if (imgCount >= 1 && widthOk && textOk && linkOk) {
-                best = node;
-                break;
-            }
-
-            node = node.parentElement;
+        for (const link of deepQueryAll('a[href]', card)) {
+            const asin = asinFrom(link.getAttribute('href'));
+            if (asin) return asin;
         }
-
-        return best || link.closest(".s-widget-container") || link.parentElement;
+        // Alcuni provider espongono il prodotto in un attributo JSON.
+        if (card.matches('bds-card-product-provider, bds-card')) {
+            for (const attribute of card.attributes) {
+                const match = attribute.value.match(/"asin"\s*:\s*"([A-Z0-9]{10})"/i);
+                if (match) return match[1].toUpperCase();
+            }
+        }
+        return '';
     }
 
-    function normalizeCandidate(el) {
-        return (
-            el.closest('div[data-component-type="s-search-result"]') ||
-            el.closest('[data-kdp-horizontal-card="1"]') ||
-            el.closest('li.a-carousel-card') ||
-            el.closest('div.a-carousel-card') ||
-            el.closest('.a-carousel-card') ||
-            el.closest('[data-cy="asin-faceout-container"]') ||
-            el.closest('[data-testid*="product"]') ||
-            el.closest('.puis-card-container') ||
-            el.closest('.AdHolder') ||
-            el.closest('div[data-asin]') ||
-            el.closest('li[data-asin]') ||
-            el.closest('div[cel_widget_id]') ||
-            el
-        );
+    function cardFrom(element) {
+        // Amazon Books Store /amz-books/store usa questo nuovo componente.
+        const faceout = deepClosest(element,
+            'bds-unified-book-faceout, [data-csa-c-component="BDS-UNIFIED-BOOK-FACEOUT"]');
+        if (faceout) return faceout;
+        const provider = deepClosest(element, 'bds-card-product-provider');
+        if (provider) return provider;
+        const result = deepClosest(element, '[data-component-type="s-search-result"]');
+        if (result) return result;
+        const carouselCard = deepClosest(element, '.a-carousel-card');
+        if (carouselCard) return carouselCard;
+        return deepClosest(element,
+            'bds-card, [data-csa-c-item-type="asin"][data-csa-c-item-id], [data-component-type="s-search-result"], .a-carousel-card, ' +
+            '[data-cy="asin-faceout-container"], .puis-card-container, li[data-asin], div[data-asin]');
     }
 
     function getCards() {
-        const finalCards = new Set();
+        const cards = new Set();
+        const candidates = deepQueryAll(
+            'bds-unified-book-faceout, [data-csa-c-component="BDS-UNIFIED-BOOK-FACEOUT"], ' +
+            '[data-csa-c-item-type="asin"][data-csa-c-item-id], ' +
+            'bds-card-product-provider, bds-card, [data-component-type="s-search-result"], ' +
+            '.a-carousel-card, [data-cy="asin-faceout-container"], ' +
+            '.puis-card-container, li[data-asin], div[data-asin], a[href]'
+        );
+        for (const element of candidates) {
+            if (element.matches('a[href]') && !asinFrom(element.getAttribute('href'))) continue;
+            const card = cardFrom(element);
+            if (!card || !card.isConnected || card.closest('.kdp-lux')) continue;
+            if (getAsin(card)) cards.add(card);
+        }
+        return [...cards];
+    }
 
-        document
-            .querySelectorAll(`
-                div[data-component-type="s-search-result"],
-                div[data-asin],
-                li[data-asin],
-                .puis-card-container,
-                .AdHolder,
-                .a-carousel-card,
-                li.a-carousel-card,
-                div.a-carousel-card,
-                [data-cy="asin-faceout-container"],
-                [data-testid*="product"],
-                div[cel_widget_id]
-            `)
-            .forEach(el => {
-                const normalized = normalizeCandidate(el);
-                const asin =
-                    extractAsinFromElement(normalized) ||
-                    extractAsinFromElement(el);
-
-                if (!asin) return;
-
-                normalized.setAttribute("data-kdp-asin", asin);
-                finalCards.add(normalized);
-            });
-
-        document
-            .querySelectorAll("a[href]")
-            .forEach(link => {
-                const href = link.getAttribute("href") || link.href || "";
-                const asin = parseAsinFromUrl(href);
-
-                if (!asin) return;
-
-                const card = findProductCardFromLink(link);
-
-                if (!card) return;
-
-                card.setAttribute("data-kdp-asin", asin);
-                card.setAttribute("data-kdp-horizontal-card", "1");
-
-                const normalized = normalizeCandidate(card);
-                normalized.setAttribute("data-kdp-asin", asin);
-                finalCards.add(normalized);
-            });
-
-        return [...finalCards];
+    function expandLayout(card) {
+        const cardWidth = card.getBoundingClientRect().width;
+        let node = card;
+        for (let count = 0; node && node !== document.body && count < 12; count++) {
+            if (node.style) {
+                node.style.setProperty('height', 'auto', 'important');
+                node.style.setProperty('max-height', 'none', 'important');
+                node.style.setProperty('min-height', '0', 'important');
+            }
+            // Nessuna modifica a overflow-x: frecce e scorrimento restano gestiti da Amazon.
+            if (node.matches?.('bds-carousel, .a-carousel, .a-carousel-viewport, #carousel-container, #carousel-list')) break;
+            // Non risaliamo fino ai grandi contenitori dell'intera pagina.
+            if (node !== card && cardWidth > 0 && node.getBoundingClientRect().width > cardWidth * 2.5) break;
+            node = parentOf(node);
+        }
     }
 
     function getOrCreateBox(card) {
-        const existingBoxes = card.querySelectorAll(".kdp-lux");
-
-        if (existingBoxes.length > 0) {
-            existingBoxes.forEach((box, index) => {
-                if (index > 0) box.remove();
-            });
-            return existingBoxes[0];
+        const existing = deepQueryAll('.kdp-lux', card);
+        const box = boxesByCard.get(card) || existing[0] || document.createElement('div');
+        existing.filter(element => element !== box).forEach(element => element.remove());
+        boxesByCard.set(card, box);
+        if (!box.className) box.className = 'kdp-lux';
+        const unified = card.matches(
+            'bds-unified-book-faceout, [data-csa-c-component="BDS-UNIFIED-BOOK-FACEOUT"]');
+        if (unified && card.parentNode) {
+            // Fratello esterno al faceout: funziona anche se il suo shadow root è chiuso.
+            // Non inseriamo il badge nel light DOM del faceout, dove può restare invisibile.
+            const mount = card.parentNode;
+            ensureStyle(mount.getRootNode());
+            if (box.parentNode !== mount || box.nextSibling !== card) {
+                mount.insertBefore(box, card);
+            }
+            box.setAttribute('data-kdp-for', getAsin(card));
+            if (mount.nodeType === 1 && mount.matches('bds-carousel-item')) {
+                mount.style.setProperty('display', 'block', 'important');
+            }
+            expandLayout(mount.nodeType === 1 ? mount : card);
+            return box;
         }
-
-        const box = document.createElement("div");
-        box.className = "kdp-lux";
-
-        const container =
-            card.querySelector(".s-card-container") ||
-            card.querySelector(".puis-card-container") ||
-            card.querySelector(".sg-col-inner") ||
-            card;
-
-        container.insertAdjacentElement("afterbegin", box);
-
+        const actual = card.matches('bds-card')
+            ? card : deepQueryAll('bds-card', card)[0] || card;
+        const mount = actual.shadowRoot || actual;
+        ensureStyle(mount.getRootNode());
+        // Il box e il contenuto originale sono fratelli: non entra nel frame dell'immagine.
+        if (box.parentNode !== mount || mount.firstChild !== box) {
+            mount.insertBefore(box, mount.firstChild);
+        }
+        if (actual.style) actual.style.setProperty('display', 'block', 'important');
+        expandLayout(actual);
         return box;
     }
 
-    function markLoading(card, asin) {
+    function showStatus(card, message, error = false) {
         const box = getOrCreateBox(card);
-        box.className = "kdp-lux kdp-loading";
-        box.innerHTML = `
-            <div class="kdp-lux-top">
-                <span class="kdp-lux-brand">KDP</span>
-                <span class="kdp-lux-chip"><strong>Scan</strong>${htmlEscape(asin)}</span>
-            </div>
-        `;
+        box.className = 'kdp-lux ' + (error ? 'kdp-error' : 'kdp-loading');
+        box.innerHTML = `<div class="kdp-lux-row"><span class="kdp-lux-brand">KDP</span>
+            <span class="kdp-lux-chip">${escape(message)}</span></div>`;
     }
 
-    function markError(card, message) {
-        const box = getOrCreateBox(card);
-        box.className = "kdp-lux kdp-error";
-        box.innerHTML = `
-            <div class="kdp-lux-top">
-                <span class="kdp-lux-brand">KDP</span>
-                <span class="kdp-lux-chip"><strong>Err</strong>${htmlEscape(message)}</span>
-            </div>
-        `;
-    }
-
-    function extractLines(doc) {
-        const selectors = [
-            "#detailBullets_feature_div",
-            "#detailBulletsWrapper_feature_div",
-            "#productDetails_detailBullets_sections1",
-            "#productDetails_db_sections",
-            "#SalesRank",
-            "#detailBullets_averageCustomerReviews"
-        ];
-
-        let chunks = [];
-
-        selectors.forEach(sel => {
-            const el = doc.querySelector(sel);
-            if (el) chunks.push(cleanMultiline(el.innerText));
+    function request(url) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'GET', url, timeout: 25000,
+                onload(response) {
+                    if (response.status < 200 || response.status >= 400) {
+                        reject(new Error(`HTTP ${response.status}`));
+                    } else resolve(response.responseText);
+                },
+                onerror: () => reject(new Error('Errore rete')),
+                ontimeout: () => reject(new Error('Timeout'))
+            });
         });
-
-        if (!chunks.length && doc.body) {
-            chunks.push(cleanMultiline(doc.body.innerText));
-        }
-
-        return chunks
-            .join("\n")
-            .split("\n")
-            .map(line => cleanText(line))
-            .filter(Boolean);
     }
 
-    function getField(lines, labelRegex) {
-        for (const line of lines) {
-            const normalized = line.replace(/\s*[:：]\s*/g, ": ");
-            const parts = normalized.split(": ");
+    const RANK_LABEL = /best\s*sellers?\s*rank|bestseller|classifica|classement|clasificaci[oó]n|mais vendidos|売れ筋ランキング/i;
+    const PUBLISHER_LABEL = /^(publisher|editore|éditeur|editeur|herausgeber|editorial|editor|publicador|verlag|出版社)$/i;
 
-            if (parts.length < 2) continue;
-
-            const label = cleanText(parts[0]);
-            const value = cleanText(parts.slice(1).join(": "));
-
-            if (labelRegex.test(label)) {
-                return value;
-            }
+    function detailRows(doc) {
+        const rows = [];
+        const items = doc.querySelectorAll(
+            '#detailBulletsWrapper_feature_div li, #detailBullets_feature_div li, ' +
+            '#productDetails_detailBullets_sections1 tr, #productDetails_db_sections tr, ' +
+            '#productDetails_techSpec_section_1 tr'
+        );
+        for (const item of items) {
+            const labelElement = item.querySelector('th, .a-text-bold');
+            const rawLabel = text(labelElement);
+            const label = rawLabel.replace(/[:：\s]+$/g, '');
+            const value = item.querySelector('td');
+            rows.push({
+                element: item, label,
+                value: value ? text(value) : text(item).replace(rawLabel, '').replace(/^[:：\s]+/, ''),
+                text: text(item)
+            });
         }
-
-        return "";
+        return rows;
     }
 
-    function extractPublisher(lines, detailText) {
-        let publisher =
-            getField(lines, /^Publisher$/i) ||
-            getField(lines, /^Editore$/i) ||
-            getField(lines, /^Éditeur$/i) ||
-            getField(lines, /^Herausgeber$/i) ||
-            "";
-
-        if (publisher) {
-            return cleanPublisherValue(publisher);
-        }
-
-        const patterns = [
-            /Publisher\s*[:：]\s*(.*?)(?=\s+(?:Accessibility|Publication date|Language|File size|Screen Reader|Enhanced typesetting|X-Ray|Word Wise|Print length|Page Flip|Book\s+\d+\s+of\s+\d+|Best Sellers Rank|Customer Reviews|ASIN)\s*[:：]|$)/i,
-            /Editore\s*[:：]\s*(.*?)(?=\s+(?:Data di pubblicazione|Lingua|Dimensioni file|Lunghezza stampa|Classifica|Recensioni|ASIN)\s*[:：]|$)/i,
-            /Éditeur\s*[:：]\s*(.*?)(?=\s+(?:Date de publication|Langue|Taille du fichier|Classement|Commentaires|ASIN)\s*[:：]|$)/i,
-            /Herausgeber\s*[:：]\s*(.*?)(?=\s+(?:Erscheinungstermin|Sprache|Dateigröße|Amazon Bestseller-Rang|Kundenrezensionen|ASIN)\s*[:：]|$)/i
-        ];
-
-        for (const pattern of patterns) {
-            const match = detailText.match(pattern);
-            if (match && match[1]) {
-                return cleanPublisherValue(match[1]);
-            }
-        }
-
-        return "";
-    }
-
-    function cleanPublisherValue(value) {
-        return cleanText(value)
-            .replace(/\s+(Accessibility|Publication date|Language|File size|Screen Reader|Enhanced typesetting|X-Ray|Word Wise|Print length|Page Flip|Book\s+\d+\s+of\s+\d+|Best Sellers Rank|Customer Reviews|ASIN)\s*:.*$/i, "")
-            .replace(/\s+(Data di pubblicazione|Lingua|Dimensioni file|Lunghezza stampa|Classifica|Recensioni|ASIN)\s*:.*$/i, "")
+    function cleanCategory(value) {
+        return clean(value)
+            .replace(/\([^)]*(?:top\s*100|visualizza|vedi|see|voir|ver los|ansehen)[^)]*\)/gi, '')
+            .replace(/\s+(?:Customer Reviews|Recensioni clienti|Commentaires client|Kundenrezensionen|Opiniones de clientes|ASIN|Publisher|Editore|Éditeur|Herausgeber)\s*[:：].*$/i, '')
             .trim();
     }
 
-    function parseEnglishRanks(text) {
-        const ranks = [];
-        const pattern = /#\s*([\d,.]+)\s+in\s+(.+?)(?=\s+#\s*[\d,.]+\s+in\s+|$)/gi;
-
+    function parseRanksFromText(source) {
+        const result = [];
+        const prefix = String.raw`(?:#|n(?:[.º°]|°\s*)?|nr\.?|no\.?)`;
+        const connector = String.raw`(?:in der|in den|nella|nelle|nei|nel|dans|in|en|di|em|im)`;
+        const regex = new RegExp(
+            `${prefix}\\s*([0-9][0-9.,\\s]*)\\s+${connector}\\s+(.+?)(?=\\s*${prefix}\\s*[0-9]|$)`, 'gi'
+        );
         let match;
-
-        while ((match = pattern.exec(text)) !== null) {
-            let rank = "#" + match[1].replace(/\s/g, "");
-            let category = cleanText(match[2]);
-
-            category = category
-                .replace(/\(.*?Top\s+100.*?\)/gi, "")
-                .replace(/\(See.*?\)/gi, "")
-                .replace(/\(Voir.*?\)/gi, "")
-                .replace(/\(Vedi.*?\)/gi, "")
-                .replace(/\(.*?\)/g, "")
-                .replace(/Customer Reviews.*$/i, "")
-                .replace(/ASIN.*$/i, "")
-                .replace(/Publisher.*$/i, "")
-                .replace(/Publication date.*$/i, "")
-                .replace(/Language.*$/i, "")
-                .replace(/Print length.*$/i, "")
-                .replace(/File size.*$/i, "")
-                .trim();
-
-            if (rank && category && category.length < 140) {
-                ranks.push({ rank, category });
+        while ((match = regex.exec(clean(source)))) {
+            const category = cleanCategory(match[2]);
+            const number = match[1].replace(/\D/g, '');
+            if (number && category && category.length <= 200) {
+                result.push({ rank: '#' + Number(number).toLocaleString('it-IT'), category });
             }
         }
-
-        return ranks;
-    }
-
-    function parseLocalizedMainRank(text) {
-        const patterns = [
-            /Classement des meilleures ventes d'Amazon\s*[:\s]*(?:n[°º]\s*)?([\d\s.,]+)\s+en\s+([^#]{2,120})/i,
-            /Classifica\s+Best\s+Seller\s+di\s+Amazon\s*[:\s]*(?:n[°º]\s*)?([\d\s.,]+)\s+in\s+([^#]{2,120})/i,
-            /Amazon\s+Bestseller-Rang\s*[:\s]*(?:Nr\.\s*)?([\d\s.,]+)\s+in\s+([^#]{2,120})/i,
-            /Clasificación\s+en\s+los\s+más\s+vendidos\s+de\s+Amazon\s*[:\s]*(?:n[.ºo]*\s*)?([\d\s.,]+)\s+en\s+([^#]{2,120})/i
-        ];
-
-        for (const pattern of patterns) {
-            const match = text.match(pattern);
-
-            if (match) {
-                return [{
-                    rank: "#" + cleanText(match[1]).replace(/\s/g, ""),
-                    category: cleanText(match[2])
-                        .replace(/\(.*?\)/g, "")
-                        .replace(/Customer Reviews.*$/i, "")
-                        .replace(/ASIN.*$/i, "")
-                        .replace(/Publisher.*$/i, "")
-                        .trim()
-                }];
-            }
-        }
-
-        return [];
-    }
-
-    function parseRanks(text) {
-        let ranks = parseEnglishRanks(text);
-        if (!ranks.length) {
-            ranks = parseLocalizedMainRank(text);
-        }
-        return ranks;
-    }
-
-    function parseReviews(text) {
-        const result = {
-            rating: "",
-            count: ""
-        };
-
-        const match =
-            text.match(/Customer Reviews\s*:\s*([0-9.]+)\s+[0-9.]+\s+out of 5 stars\s*\(([\d,.\s]+)\)/i) ||
-            text.match(/([0-9.]+)\s+out of 5 stars\s*\(([\d,.\s]+)\)/i) ||
-            text.match(/([0-9.]+)\s+su 5 stelle\s*\(([\d,.\s]+)\)/i) ||
-            text.match(/([0-9.]+)\s+sur 5 étoiles\s*\(([\d,.\s]+)\)/i) ||
-            text.match(/([0-9.]+)\s+von 5 Sternen\s*\(([\d,.\s]+)\)/i);
-
-        if (match) {
-            result.rating = cleanText(match[1]);
-            result.count = cleanText(match[2]).replace(/\s/g, "");
-        }
-
         return result;
     }
 
-    function detectSelfPublished(publisher) {
-        const p = cleanText(publisher).toLowerCase();
-
-        if (/independently\s+published/i.test(p)) {
-            return {
-                label: "YES",
-                className: "sp-yes",
-                title: `Publisher: ${publisher}`
-            };
+    function parseRanks(doc, rows) {
+        const sources = new Set(rows.filter(row => RANK_LABEL.test(row.label)).map(row => row.element));
+        doc.querySelectorAll('#SalesRank, #SalesRank_feature_div, #bsr_feature_div').forEach(el => sources.add(el));
+        const result = [];
+        const seen = new Set();
+        for (const source of sources) {
+            // I link alle categorie danno un confine anche quando le righe non hanno spazi.
+            const copy = source.cloneNode(true);
+            copy.querySelectorAll('a').forEach(link => link.replaceWith(` ${text(link)} `));
+            for (const rank of parseRanksFromText(text(copy))) {
+                const key = `${rank.rank}|${rank.category}`;
+                if (!seen.has(key)) { seen.add(key); result.push(rank); }
+            }
         }
+        return result;
+    }
 
-        return {
-            label: "NO",
-            className: "sp-no",
-            title: publisher ? `Publisher: ${publisher}` : "Publisher non trovato"
-        };
+    function parseReviews(doc, rows) {
+        const ratingSource = text(doc.querySelector('#acrPopover .a-icon-alt'))
+            || doc.querySelector('#acrPopover')?.getAttribute('title')
+            || text(doc.querySelector('#averageCustomerReviews .a-icon-alt'))
+            || rows.filter(row => /reviews|recensioni|commentaires|kundenrezensionen|opiniones/i.test(row.label)).map(row => row.text).join(' ');
+        const ratingMatch = clean(ratingSource).match(/([0-5](?:[.,]\d+)?)\s*(?:out of|su|sur|von|de)\s*5/i);
+        const countSource = text(doc.querySelector('#acrCustomerReviewText'));
+        let count = countSource.match(/[0-9][0-9.,\s]*/)?.[0]?.replace(/\D/g, '') || '';
+        if (!count) count = clean(ratingSource).match(/\(([0-9][0-9.,\s]*)\)/)?.[1]?.replace(/\D/g, '') || '';
+        if (!count) count = clean(ratingSource).match(/([0-9][0-9.,\s]*)\s*(?:ratings|valutazioni|évaluations|bewertungen|valoraciones)/i)?.[1]?.replace(/\D/g, '') || '';
+        return { rating: ratingMatch ? ratingMatch[1].replace(',', '.') : '', count };
     }
 
     function parseBookData(html) {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, "text/html");
-
-        const bodyText = cleanText(doc.body ? doc.body.innerText : "");
-
-        if (
-            /Enter the characters you see below/i.test(bodyText) ||
-            /Sorry, we just need to make sure you're not a robot/i.test(bodyText)
-        ) {
-            return {
-                blocked: true
-            };
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        if (doc.querySelector('form[action*="validateCaptcha"], #captchacharacters') ||
+            /Sorry, we just need to make sure you're not a robot|Enter the characters you see below/i.test(text(doc.body))) {
+            return { blocked: true };
         }
-
-        const lines = extractLines(doc);
-        const detailText = cleanText(lines.join(" "));
-
-        const ranks = parseRanks(detailText);
-        const reviews = parseReviews(detailText);
-        const publisher = extractPublisher(lines, detailText);
-        const selfPublished = detectSelfPublished(publisher);
-
+        const rows = detailRows(doc);
+        const publisher = rows.find(row => PUBLISHER_LABEL.test(row.label))?.value || '';
+        const ranks = parseRanks(doc, rows);
+        const reviews = parseReviews(doc, rows);
+        const selfPublished = publisher ? (
+            /independently\s+published|pubblicato\s+indipendentemente|ind[eé]pendamment\s+publi[eé]|publicado\s+de\s+forma\s+independiente/i.test(publisher) ? 'YES' : 'NO'
+        ) : '?';
         return {
-            blocked: false,
-            publisher,
-            selfPublished,
-            rating: reviews.rating,
-            reviewCount: reviews.count,
-            ranks,
-            mainRank: ranks[0] || null,
-            subRanks: ranks.slice(1)
+            blocked: false, publisher, ranks, selfPublished,
+            rating: reviews.rating, reviewCount: reviews.count
         };
     }
 
     function renderData(card, data) {
-        if (data.blocked) {
-            markError(card, "Amazon CAPTCHA");
-            return;
-        }
-
         const box = getOrCreateBox(card);
-        box.className = "kdp-lux";
-
-        const main = data.mainRank
-            ? `${htmlEscape(data.mainRank.rank)} ${htmlEscape(data.mainRank.category)}`
-            : "—";
-
-        const reviews = data.rating || data.reviewCount
-            ? `${data.rating ? "⭐ " + htmlEscape(data.rating) : ""}${data.reviewCount ? " (" + htmlEscape(data.reviewCount) + ")" : ""}`
-            : "—";
-
-        const self = data.selfPublished || {
-            label: "NO",
-            className: "sp-no",
-            title: "Publisher non trovato"
-        };
-
-        const subs = data.subRanks && data.subRanks.length
-            ? data.subRanks
-                .slice(0, 4)
-                .map(r => `<span class="kdp-lux-subchip">${htmlEscape(r.rank)} ${htmlEscape(r.category)}</span>`)
-                .join("")
-            : `<span class="kdp-lux-empty">SUB —</span>`;
-
+        box.className = 'kdp-lux';
+        const main = data.ranks[0];
+        const mainText = main ? `${main.rank} ${main.category}` : '—';
+        const reviewText = [data.rating ? `★ ${data.rating}` : '', data.reviewCount ? `(${Number(data.reviewCount).toLocaleString('it-IT')})` : ''].filter(Boolean).join(' ') || '—';
+        const spClass = data.selfPublished === 'YES' ? 'sp-yes' : data.selfPublished === 'NO' ? 'sp-no' : 'sp-unknown';
         box.innerHTML = `
-            <div class="kdp-lux-top">
-                <span class="kdp-lux-brand">KDP</span>
-
-                <span class="kdp-lux-chip">
-                    <strong>BSR</strong>
-                    ${main}
-                </span>
-
-                <span class="kdp-lux-chip">
-                    <strong>REV</strong>
-                    ${reviews}
-                </span>
-
-                <span class="kdp-lux-chip ${self.className}" title="${htmlEscape(self.title)}">
-                    <strong>SP</strong>
-                    ${htmlEscape(self.label)}
-                </span>
-            </div>
-
-            <div class="kdp-lux-sub">
-                ${subs}
-            </div>
-        `;
+            <div class="kdp-lux-row"><span class="kdp-lux-brand">KDP</span>
+                <span class="kdp-lux-chip ${spClass}" title="${escape(data.publisher || 'Editore non trovato: stato sconosciuto')}"><strong>SP</strong> ${escape(data.selfPublished)}</span>
+                <span class="kdp-lux-chip"><strong>REV</strong> ${escape(reviewText)}</span></div>
+            <div class="kdp-lux-row"><span class="kdp-lux-chip"><strong>BSR</strong> ${escape(mainText)}</span></div>
+            <div class="kdp-lux-sub">${data.ranks.slice(1, 5).map(rank =>
+                `<span class="kdp-lux-chip">${escape(rank.rank)} ${escape(rank.category)}</span>`
+            ).join('') || '<span>SUB —</span>'}</div>`;
+        expandLayout(card);
     }
 
-    async function scanCard(card) {
-        const asin = getAsin(card);
-        if (!asin) return;
+    async function loadData(asin) {
+        if (cache.has(asin)) return cache.get(asin);
+        if (!pending.has(asin)) {
+            const promise = request(`${location.origin}/dp/${asin}`).then(parseBookData);
+            pending.set(asin, promise);
+            // Cleanup anche in caso di errore; nessuna promise rifiutata resta nella cache.
+            promise.then(() => pending.delete(asin), () => pending.delete(asin));
+        }
+        const data = await pending.get(asin);
+        if (!data.blocked) cache.set(asin, data);
+        return data;
+    }
 
-        markLoading(card, asin);
-
+    async function scanCard(card, asin, state) {
+        if (!card.isConnected || getAsin(card) !== asin || states.get(card) !== state) return;
+        showStatus(card, `Scan ${asin}`);
         try {
-            let data;
-
-            if (dataCache.has(asin)) {
-                data = dataCache.get(asin);
-            } else {
-                if (!promiseCache.has(asin)) {
-                    const promise = httpGet(makeProductUrl(asin))
-                        .then(html => parseBookData(html));
-
-                    promiseCache.set(asin, promise);
-                }
-
-                data = await promiseCache.get(asin);
-                dataCache.set(asin, data);
-                promiseCache.delete(asin);
-            }
-
-            if (ONLY_BOOKS && !isBookish(data)) {
-                removeBox(card);
+            const data = await loadData(asin);
+            if (!card.isConnected || getAsin(card) !== asin || states.get(card) !== state) return;
+            if (data.blocked) {
+                showStatus(card, 'Amazon CAPTCHA: apri la pagina prodotto', true);
+                state.status = 'error';
                 return;
             }
-
+            if (ONLY_BOOKS && !/book|kindle|livr|libr|bücher|buch|audible/i.test(data.ranks.map(rank => rank.category).join(' '))) {
+                boxesByCard.get(card)?.remove();
+                deepQueryAll('.kdp-lux', card).forEach(box => box.remove());
+                state.status = 'filtered';
+                return;
+            }
             renderData(card, data);
-        } catch (err) {
-            markError(card, "errore lettura");
+            state.status = 'done';
+        } catch (error) {
+            if (card.isConnected && getAsin(card) === asin && states.get(card) === state) {
+                showStatus(card, error.message || 'Errore lettura', true);
+                state.status = 'error';
+            }
         }
-    }
-
-    function enqueueCard(card) {
-        const asin = getAsin(card);
-        if (!asin) return;
-        if (queuedCards.has(card)) return;
-
-        queuedCards.add(card);
-        queue.push(card);
-        pumpQueue();
     }
 
     function pumpQueue() {
-        while (activeWorkers < MAX_CONCURRENT && queue.length > 0) {
-            const card = queue.shift();
+        while (workers < MAX_CONCURRENT && queue.length) {
+            const { card, asin, state } = queue.shift();
+            workers++;
+            scanCard(card, asin, state).catch(error => console.warn('[KDP]', error))
+                .finally(() => { workers--; pumpQueue(); });
+        }
+    }
 
-            activeWorkers++;
+    function scheduleScan() {
+        clearTimeout(scanTimer);
+        scanTimer = setTimeout(scanResults, 500);
+    }
 
-            scanCard(card)
-                .catch(() => {})
-                .finally(() => {
-                    activeWorkers--;
-                    pumpQueue();
+    function observeRoot(root) {
+        if (observedRoots.has(root)) return;
+        observedRoots.add(root);
+        const observer = new MutationObserver(records => {
+            const externalChange = records.some(record => {
+                if (record.target.nodeType === 1 && record.target.closest('.kdp-lux, #kdp-lux-style-v3')) return false;
+                if (record.type === 'attributes') return true;
+                return [...record.addedNodes, ...record.removedNodes].some(node => {
+                    if (node.nodeType !== 1) return false;
+                    return !node.matches('.kdp-lux, #kdp-lux-style-v3');
                 });
-        }
-    }
-
-    function scanVisibleResults() {
-        const cards = getCards();
-        for (const card of cards) {
-            enqueueCard(card);
-        }
-    }
-
-    function debounce(fn, delay = 500) {
-        let timer = null;
-        return function () {
-            clearTimeout(timer);
-            timer = setTimeout(fn, delay);
-        };
-    }
-
-    function startObserver() {
-        if (observerStarted) return;
-        observerStarted = true;
-
-        const debouncedScan = debounce(scanVisibleResults, 600);
-
-        const observer = new MutationObserver(() => {
-            debouncedScan();
+            });
+            if (externalChange) scheduleScan();
         });
-
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true
+        observer.observe(root, {
+            childList: true, subtree: true, attributes: true,
+            attributeFilter: ['href', 'asin', 'data-asin', 'data-csa-c-asin', 'data-csa-c-item-id']
         });
     }
 
-    function init() {
-        injectStyle();
-
-        setTimeout(scanVisibleResults, 700);
-        setTimeout(scanVisibleResults, 1800);
-        setTimeout(scanVisibleResults, 3500);
-        setTimeout(scanVisibleResults, 6000);
-
-        startObserver();
+    function scanResults() {
+        observeRoot(document.body);
+        // Individua e osserva anche shadow root creati dopo il caricamento iniziale.
+        deepQueryAll('*').forEach(element => {
+            if (element.shadowRoot) observeRoot(element.shadowRoot);
+        });
+        for (const card of getCards()) {
+            const asin = getAsin(card);
+            const old = states.get(card);
+            const hasBox = boxesByCard.get(card)?.isConnected || deepQueryAll('.kdp-lux', card).length > 0;
+            if (old?.asin === asin && (old.status !== 'done' || hasBox)) continue;
+            const state = { asin, status: 'queued' };
+            states.set(card, state);
+            queue.push({ card, asin, state });
+        }
+        pumpQueue();
     }
 
-    init();
+    if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('KDP: ripeti scansione / riprova errori', () => {
+            states = new WeakMap();
+            cache.clear();
+            queue.length = 0;
+            scheduleScan();
+        });
+    }
 
+    ensureStyle(document);
+    [400, 1200, 3000, 6000].forEach(delay => setTimeout(scanResults, delay));
+    // Serve anche quando un componente aggiunge uno shadow root senza mutazioni visibili.
+    setInterval(() => { if (!document.hidden) scanResults(); }, 7000);
 })();
