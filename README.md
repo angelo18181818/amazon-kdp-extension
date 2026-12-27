@@ -1,7 +1,7 @@
 # KDP Amazon Scanner (Firefox)
 
 ![Tampermonkey](https://img.shields.io/badge/Tampermonkey-Userscript-black?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-3.1.0-gold?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-3.1.2-gold?style=for-the-badge)
 ![Amazon](https://img.shields.io/badge/Amazon-KDP%20Research-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)
 
@@ -27,6 +27,7 @@ Hover over the **SP** badge to see the publisher when available.
 
 - **Sales rankings:** displays the first detected BSR and up to four additional category rankings.
 - **Ratings and review counts:** shows available customer review data.
+- **French rankings:** reads Amazon.fr ranks written without a `#` or `n°` prefix, such as `12 345 en Livres`.
 - **Publisher signals:** identifies recognized independent-publishing labels.
 - **Above-cover panels:** keeps research data next to the corresponding book.
 - **Amazon Books Store support:** recognizes the newer book cards used on `/amz-books/store`.
@@ -65,6 +66,12 @@ The panel reflects the ASIN and edition scanned. Rankings can differ between pap
 Amazon.com · Amazon.co.uk · Amazon.de · Amazon.fr · Amazon.it · Amazon.es · Amazon.ca · Amazon.com.au
 
 The script is configured for the `www.amazon.*` addresses of these marketplaces. Data availability and parsing depend on the local language and page layout; not every layout is supported.
+
+## What's new in v3.1.2
+
+- Fixed BSR parsing on **Amazon.fr**, where ranks can appear without a `#` or `n°` prefix.
+- Ignored the "Voir les 100 premiers" link so it is not mistaken for a ranking.
+- Fixed ranks being cut short in table layouts when the label and number have no space between them.
 
 ## What's new in v3.1.0
 

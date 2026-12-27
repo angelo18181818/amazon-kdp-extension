@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KDP Amazon Scanner - Above Cover Fix
 // @namespace    kdp-scanner
-// @version      3.1.1
+// @version      3.1.2
 // @description  BSR, recensioni ed editore sopra le copertine; supporto shadow DOM e carousel.
 // @author       Angel
 // @match        https://www.amazon.com/*
@@ -338,6 +338,8 @@
             // I link alle categorie danno un confine anche quando le righe non hanno spazi.
             const copy = source.cloneNode(true);
             copy.querySelectorAll('a').forEach(link => link.replaceWith(` ${text(link)} `));
+            // Nelle tabelle etichetta e numero sono attaccati ("d'Amazon12 345 en Livres").
+            copy.querySelectorAll('th, td, li, br').forEach(element => element.before(' '));
             for (const rank of parseRanksFromText(text(copy))) {
                 const key = `${rank.rank}|${rank.category}`;
                 if (!seen.has(key)) { seen.add(key); result.push(rank); }
