@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KDP Amazon Scanner - Above Cover Fix
 // @namespace    kdp-scanner
-// @version      3.1.0
+// @version      3.1.1
 // @description  BSR, recensioni ed editore sopra le copertine; supporto shadow DOM e carousel.
 // @author       Angel
 // @match        https://www.amazon.com/*
@@ -306,11 +306,20 @@
         const result = [];
         const prefix = String.raw`(?:#|n(?:[.º°]|°\s*)?|nr\.?|no\.?)`;
         const connector = String.raw`(?:in der|in den|nella|nelle|nei|nel|dans|in|en|di|em|im)`;
-        const regex = new RegExp(
-            `${prefix}\\s*([0-9][0-9.,\\s]*)\\s+${connector}\\s+(.+?)(?=\\s*${prefix}\\s*[0-9]|$)`, 'gi'
-        );
+        // Il link "(Voir les 100 premiers en Livres)" contiene "100 ... en": va tolto prima.
+        const input = clean(source).replace(/\([^()]*\b100\b[^()]*\)/g, ' ');
+        // amazon.fr scrive "12 345 en Livres", senza "#" o "n°" davanti al numero.
+        const hasPrefix = new RegExp(`^[^0-9]*(?<!\\p{L})${prefix}\\s*[0-9]`, 'iu').test(input);
+        const bareNumber = String.raw`(?:[0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)`;
+        const optionalPrefix = `(?<![\\p{L}0-9])(?:${prefix}\\s*)?`;
+        const regex = hasPrefix
+            ? new RegExp(
+                `${prefix}\\s*([0-9][0-9.,\\s]*)\\s+${connector}\\s+(.+?)(?=\\s*${prefix}\\s*[0-9]|$)`, 'gi')
+            : new RegExp(
+                `${optionalPrefix}(${bareNumber})\\s+${connector}\\s+(.+?)` +
+                `(?=\\s+${optionalPrefix}${bareNumber}\\s+${connector}\\s|$)`, 'giu');
         let match;
-        while ((match = regex.exec(clean(source)))) {
+        while ((match = regex.exec(input))) {
             const category = cleanCategory(match[2]);
             const number = match[1].replace(/\D/g, '');
             if (number && category && category.length <= 200) {
